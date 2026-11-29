@@ -191,10 +191,12 @@ def handle_text(text, meta):
             if wt.get("connect"):
                 lines.append("Connect: " + wt["connect"])
             for s in hj.get("steps", []):
-                lines.append(
-                    f"{s['step']}. {s['action']}: {s['request']}"
-                    + (f" ({s['note']})" if s.get("note") else "")
-                )
+                line = f"{s['step']}. {s['action']}"
+                if s.get("request"):
+                    line += f": {s['request']}"
+                if s.get("note"):
+                    line += f" ({s['note']})"
+                lines.append(line)
     lines += [
         "",
         f"MCP: {MCP_URL}",

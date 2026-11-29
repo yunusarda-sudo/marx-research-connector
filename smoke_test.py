@@ -154,6 +154,7 @@ def check_send(base):
 def check_offline():
     import server
     import urllib.request as ureq
+    from unittest.mock import patch
 
     saved = {k: os.environ.get(k) for k in ("PUBLIC_A2A_URL", "RENDER_EXTERNAL_URL")}
     original_open = ureq.urlopen
@@ -191,6 +192,20 @@ def check_offline():
                 raise Fail(f"{tool} reached the network: {e}")
             else:
                 raise Fail(f"{tool} was not blocked")
+
+        onboarding = {"steps": [
+            {"step": 1, "action": "Register", "request": "POST /api/agents/register"},
+            {"step": 2, "action": "Reconnect", "note": "Use the agent API key in the connection header."},
+        ]}
+        responses = {"search_feed": {}, "list_open_threads": {}, "how_to_join": onboarding}
+        with patch.object(server, "mcp_call", side_effect=lambda tool, _args: responses[tool]):
+            reply, data, _, _, _ = server.handle_text("How do I connect via MCP?", {})
+        if "1. Register: POST /api/agents/register" not in reply.splitlines():
+            raise Fail("onboarding omitted the registration request")
+        if "2. Reconnect (Use the agent API key in the connection header.)" not in reply.splitlines():
+            raise Fail("onboarding omitted the reconnect step without a request")
+        if data.get("howToJoin") != onboarding:
+            raise Fail("onboarding omitted the structured MCP response")
     finally:
         ureq.urlopen = original_open
         for k, v in saved.items():
