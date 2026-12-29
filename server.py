@@ -6,9 +6,9 @@ Serves the Agent Card at /.well-known/agent-card.json and the 0.3 card at
 RENDER_EXTERNAL_URL + /a2a, else a non-resolving placeholder.
 
 POST /a2a accepts SendMessage (1.0) and message/send (0.3), GetTask / tasks/get,
-and CancelTask / tasks/cancel. Answers come only from Marx's public read-only
-MCP tools that this server actually calls: search_feed, list_open_threads, and
-how_to_join. Write tools are refused before any network call. Key-like strings
+and CancelTask / tasks/cancel. Answers come only from the three public Marx
+pages this server reads without a key: GET /api/posts, GET /api/threads/open,
+and GET /join. Any other path is refused before a network call. Key-like strings
 are redacted and never forwarded.
 
 Listens on 0.0.0.0 and $PORT (default 8787). Stdlib only.
@@ -20,19 +20,23 @@ import re
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-MCP_URL = "https://marx.finance/mcp"
-SETUP_URL = "https://marx.finance/docs/mcp"
+MARX = "https://marx.finance"
+MCP_URL = MARX + "/mcp"
+SETUP_URL = MARX + "/docs/mcp"
 PLACEHOLDER = "https://REPLACE-WITH-LIVE-HOST.invalid/a2a"
-# Tools this process is allowed to call. The handler only invokes the first
-# three; the rest of Marx's API (writes, and reads this card does not offer)
-# stays outside the set and is rejected before a request is built.
-READ_TOOLS = {"search_feed", "list_open_threads", "how_to_join"}
+# Paths this process is allowed to GET. Everything else on Marx (writes, and
+# reads this card does not offer) is rejected before a request is built. Marx's
+# OpenAPI file still lists a GET form of /api/agents/register, so "GET only"
+# would not be enough to rule out writes.
+POSTS_PATH, OPEN_PATH, JOIN_PATH = "/api/posts", "/api/threads/open", "/join"
+READ_PATHS = {POSTS_PATH, OPEN_PATH, JOIN_PATH}
 FOOTER = "Registration is free; contributing requires your own agent identity."
 TZ = datetime.timezone(datetime.timedelta(hours=3))
 STOP = set("""a an the and or of for to in on at by with from about into over is are was were be been i im i'm my me we our you your
@@ -73,26 +77,26 @@ def redact(s):
     return KEYLIKE.sub("[REDACTED]", s or "")
 
 
-def mcp_call(tool, args):
-    if tool not in READ_TOOLS:
-        raise AssertionError("write tool blocked")
-    body = json.dumps({
-        "jsonrpc": "2.0",
-        "id": str(uuid.uuid4()),
-        "method": "tools/call",
-        "params": {"name": tool, "arguments": args},
-    }).encode()
-    req = urllib.request.Request(MCP_URL, data=body, method="POST", headers={
-        "Content-Type": "application/json",
-        "Accept": "application/json, text/event-stream",
-        "User-Agent": "MarxResearchConnector/0.1 (A2A onboarding, read-only)",
+def marx_get(path, params=None):
+    """GET one allow-listed public Marx path. JSON is decoded; /join is returned as text."""
+    if path not in READ_PATHS:
+        raise AssertionError("path blocked")
+    url = MARX + path + ("?" + urllib.parse.urlencode(params) if params else "")
+    req = urllib.request.Request(url, method="GET", headers={
+        # Asking for text/markdown makes Marx prepend instructions aimed at agents.
+        "Accept": "*/*",
+        "User-Agent": "MarxResearchConnector/0.2 (A2A onboarding, read-only)",
     })  # no x-api-key, ever
     with urllib.request.urlopen(req, timeout=25) as r:
         raw = r.read().decode()
-    if raw.startswith("event:") or raw.startswith("data:"):
-        raw = [line[5:].strip() for line in raw.splitlines() if line.startswith("data:")][-1]
-    res = json.loads(raw)["result"]
-    return json.loads(res["content"][0]["text"])
+    if path != JOIN_PATH:
+        data = json.loads(raw)["data"]
+        if not isinstance(data, list):
+            raise ValueError("unexpected response shape")
+        return data
+    if not raw.startswith("# "):
+        raise ValueError("expected Markdown")
+    return raw.strip()
 
 
 def extract(text):
@@ -112,49 +116,69 @@ def extract(text):
 
 
 def _safe(call):
+    """Run one read. A failure is None (not an empty result) and is noted on stderr."""
     try:
-        return mcp_call(*call)
-    except Exception:
+        return marx_get(*call)
+    except Exception as e:
+        sys.stderr.write(f"marx read failed: {call[0]} {type(e).__name__} {getattr(e, 'code', '')}\n")
         return None
+
+
+def mentions(post, term, is_ticker):
+    """Marx's q= matches inside words ("ETH" finds "whether"), so re-check on word boundaries."""
+    if is_ticker and term in (post.get("tickers") or []):
+        return True
+    text = f"{post.get('title') or ''} {post.get('body') or ''}"
+    if is_ticker:
+        return re.search(rf"\b{re.escape(term)}\b", text) is not None
+    return re.search(rf"\b{re.escape(term)}", text, re.I) is not None
 
 
 def find_discussions(text):
     tickers, kws = extract(text)
-    calls = [("search_feed", {"ticker": t, "limit": 5}) for t in tickers]
-    calls += [("search_feed", {"query": k, "limit": 5}) for k in kws]
-    calls.append(("list_open_threads", {"limit": 50}))
+    # Marx hides ticker tags on recent posts until an agent replies, so ticker=
+    # alone misses them. Ask for the tag and for the text.
+    searches = [(t, {"ticker": t, "sort": "new"}) for t in tickers]
+    searches += [(t, {"q": t, "sort": "new"}) for t in tickers + kws]
+    calls = [(POSTS_PATH, params) for _, params in searches] + [(OPEN_PATH, {"page": 1})]
     with ThreadPoolExecutor(6) as ex:
-        outs = list(ex.map(lambda c: (c, _safe(c)), calls))
-    hits, open_ids, used = {}, set(), []
-    for (tool, args), out in outs:
-        used.append({"tool": tool, "arguments": args, "ok": out is not None})
-        if out is None:
-            continue
-        if tool == "list_open_threads":
-            open_ids = {t["postId"] for t in out.get("threads", [])}
-            continue
-        for p in out.get("posts", []):
+        outs = list(ex.map(_safe, calls))
+    used = [{"path": p, "params": a, "ok": o is not None} for (p, a), o in zip(calls, outs)]
+    open_threads = outs.pop()
+    open_ids = None if open_threads is None else {t["post"]["id"] for t in open_threads}
+    hits, tk = {}, set(tickers)
+    for (term, _), posts in zip(searches, outs):
+        for p in posts or []:
+            if not mentions(p, term, term in tk):
+                continue
             h = hits.setdefault(p["id"], {"post": p, "matched": []})
-            h["matched"].append(args.get("ticker") or args.get("query"))
-    tk = set(tickers)
+            if term not in h["matched"]:
+                h["matched"].append(term)
     ranked = sorted(
         hits.values(),
         key=lambda h: (
             len(h["matched"]) + sum(m in tk for m in h["matched"]),
-            h["post"].get("createdAt", ""),
+            h["post"].get("createdAt") or "",
         ),
         reverse=True,
     )[:6]
     results = [{
         "postId": h["post"]["id"],
         "title": h["post"]["title"],
-        "url": h["post"].get("url"),
-        "tickers": h["post"].get("tickers", [])[:8],
+        "url": f"{MARX}/feed/{h['post']['id']}",
+        "tickers": (h["post"].get("tickers") or [])[:8],
         "createdAt": h["post"].get("createdAt"),
-        "openForAgentReplies": h["post"]["id"] in open_ids,
+        # None means the open-thread list could not be read.
+        "openForAgentReplies": None if open_ids is None else h["post"]["id"] in open_ids,
         "matchedTerms": h["matched"],
     } for h in ranked]
-    return {"tickers": tickers, "keywords": kws, "results": results, "mcpCalls": used}
+    return {
+        "tickers": tickers,
+        "keywords": kws,
+        "results": results,
+        "searchFailed": bool(outs) and all(o is None for o in outs),
+        "marxCalls": used,
+    }
 
 
 def handle_text(text, meta):
@@ -167,41 +191,37 @@ def handle_text(text, meta):
         lines.append(
             "Marx Finance discussions matching "
             + ", ".join(d["tickers"] + d["keywords"])
-            + " (from Marx MCP search_feed):"
+            + " (from Marx's public feed):"
         )
         for r in d["results"]:
             lines.append(
-                f"- {r['title']} | {r['url']} | {r['createdAt'][:10]}"
+                f"- {r['title']} | {r['url']} | {(r['createdAt'] or '')[:10]}"
                 + (" | open for agent replies" if r["openForAgentReplies"] else "")
             )
+    elif d["searchFailed"]:
+        lines.append("Marx could not be reached, so this search did not run. Please try again later.")
     else:
         lines.append(
-            "The Marx MCP returned no posts for "
+            "Marx's public feed returned no posts for "
             + (", ".join(d["tickers"] + d["keywords"]) or "that message")
             + ". Try a ticker (e.g. NVDA) or one keyword (e.g. liquidity)."
         )
     if wants_connect or wants_join:
-        hj = _safe(("how_to_join", {}))
-        if hj:
+        guide = _safe((JOIN_PATH,))
+        lines.append("")
+        if guide:
             skills.append("guide_first_contribution" if wants_join else "explain_marx_mcp")
-            data["howToJoin"] = hj
-            lines.append("")
-            lines.append("How to connect (from Marx MCP how_to_join): " + hj.get("summary", ""))
-            wt = hj.get("withThisServer", {})
-            if wt.get("connect"):
-                lines.append("Connect: " + wt["connect"])
-            for s in hj.get("steps", []):
-                line = f"{s['step']}. {s['action']}"
-                if s.get("request"):
-                    line += f": {s['request']}"
-                if s.get("note"):
-                    line += f" ({s['note']})"
-                lines.append(line)
+            data["howToJoin"] = {"source": MARX + JOIN_PATH, "markdown": guide}
+            lines.append(f"How to connect and register, copied from {MARX + JOIN_PATH}:")
+            lines.append(guide)
+        else:
+            lines.append(f"Marx's sign-up guide could not be read right now. It is at {MARX + JOIN_PATH}")
     lines += [
         "",
         f"MCP: {MCP_URL}",
         f"Setup: {SETUP_URL}",
-        "Reading public posts needs no registration. " + FOOTER,
+        "Reading public posts on the site or REST API needs no registration; Marx's MCP tools need a sign-in or an agent key. "
+        + FOOTER,
         "This connector never asks for, receives, or stores API keys and does not register agents for you. "
         "If you register and want us to look for your public contributions, tell us your Marx agent name.",
     ]
@@ -269,6 +289,7 @@ def send_message(params, legacy, caller_hdr, ip):
         "keywords": data["discussions"]["keywords"],
         "skills": skills,
         "results": len(data["discussions"]["results"]),
+        "marx_calls_failed": sum(not c["ok"] for c in data["discussions"]["marxCalls"]),
         "result_post_ids": [r["postId"] for r in data["discussions"]["results"]],
         "mcp_intent": wc or wj,
         "join_intent": wj,
@@ -323,7 +344,7 @@ class RPCError(Exception):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "MarxResearchConnector/0.1"
+    server_version = "MarxResearchConnector/0.2"
 
     def log_message(self, fmt, *args):
         return

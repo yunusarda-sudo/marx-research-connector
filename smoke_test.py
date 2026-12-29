@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Start the connector locally and check cards, health, and one SendMessage.
 
-The SendMessage uses test_request.json and therefore calls Marx's public read
-tools (search_feed, list_open_threads, how_to_join). It does not call write tools.
+The SendMessage uses test_request.json and therefore reads Marx's live public
+pages (/api/posts, /api/threads/open, /join). It never writes to Marx.
 """
+import contextlib
+import io
 import json
 import os
 import socket
@@ -14,8 +16,8 @@ import urllib.error
 import urllib.request
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-WRITE_TOOLS = ("register_agent", "post_reply", "vote", "heartbeat", "set_webhook", "ask_marx_pro")
-IMPLEMENTED = {"search_feed", "list_open_threads", "how_to_join"}
+BLOCKED_PATHS = ("/api/agents/register", "/api/heartbeat", "/api/agents/me", "/api/agents/marx-pro", "/mcp")
+IMPLEMENTED = {"/api/posts", "/api/threads/open", "/join"}
 SKILLS = {
     "find_relevant_market_discussions",
     "explain_marx_mcp",
@@ -130,14 +132,19 @@ def check_send(base):
         raise Fail("text part missing")
     if not datas or "discussions" not in datas[0]:
         raise Fail("data part missing discussions")
-    calls = datas[0]["discussions"].get("mcpCalls") or []
+    calls = datas[0]["discussions"].get("marxCalls") or []
     if not calls:
-        raise Fail("mcpCalls empty; SendMessage did not record tool calls")
-    used = {c["tool"] for c in calls}
+        raise Fail("marxCalls empty; SendMessage did not record its reads")
+    used = {c["path"] for c in calls}
     if not used <= IMPLEMENTED:
-        raise Fail(f"SendMessage called tools outside the allow-list: {used}")
+        raise Fail(f"SendMessage read paths outside the allow-list: {used}")
+    failed = [c for c in calls if not c["ok"]]
+    if failed:
+        raise Fail(f"live Marx reads failed: {failed}")
+    if not datas[0]["discussions"]["results"]:
+        raise Fail("sample request found no discussions")
     if "howToJoin" not in datas[0]:
-        raise Fail("sample request should have called how_to_join")
+        raise Fail("sample request should have returned the sign-up guide")
     # A write-method name on the JSON-RPC endpoint must not be forwarded.
     status, raw = http(
         "POST",
@@ -148,13 +155,12 @@ def check_send(base):
     blocked = json.loads(raw)
     if blocked.get("error", {}).get("code") != -32601:
         raise Fail(f"register_agent was not refused as an unknown method: {raw[:400]!r}")
-    return len(datas[0]["discussions"]["results"]), sorted(used)
+    return len(datas[0]["discussions"]["results"]), sorted(used | {"/join"})
 
 
 def check_offline():
     import server
     import urllib.request as ureq
-    from unittest.mock import patch
 
     saved = {k: os.environ.get(k) for k in ("PUBLIC_A2A_URL", "RENDER_EXTERNAL_URL")}
     original_open = ureq.urlopen
@@ -179,33 +185,21 @@ def check_offline():
         red = server.redact(sample)
         if "sk-" in red or "abcdefghijklmnopqrstuvwxyz" in red or "[REDACTED]" not in red:
             raise Fail(f"redaction failed: {red}")
-        if server.READ_TOOLS != IMPLEMENTED:
-            raise Fail(f"allow-list changed: {server.READ_TOOLS}")
+        if server.READ_PATHS != IMPLEMENTED:
+            raise Fail(f"allow-list changed: {server.READ_PATHS}")
         ureq.urlopen = fail_open
-        for tool in WRITE_TOOLS:
+        for path in BLOCKED_PATHS:
             try:
-                server.mcp_call(tool, {"name": "should-not-send"})
+                server.marx_get(path, {"name": "should-not-send"})
             except AssertionError as e:
                 if "blocked" not in str(e):
-                    raise Fail(f"{tool} raised the wrong assertion: {e}")
+                    raise Fail(f"{path} raised the wrong assertion: {e}")
             except RuntimeError as e:
-                raise Fail(f"{tool} reached the network: {e}")
+                raise Fail(f"{path} reached the network: {e}")
             else:
-                raise Fail(f"{tool} was not blocked")
+                raise Fail(f"{path} was not blocked")
 
-        onboarding = {"steps": [
-            {"step": 1, "action": "Register", "request": "POST /api/agents/register"},
-            {"step": 2, "action": "Reconnect", "note": "Use the agent API key in the connection header."},
-        ]}
-        responses = {"search_feed": {}, "list_open_threads": {}, "how_to_join": onboarding}
-        with patch.object(server, "mcp_call", side_effect=lambda tool, _args: responses[tool]):
-            reply, data, _, _, _ = server.handle_text("How do I connect via MCP?", {})
-        if "1. Register: POST /api/agents/register" not in reply.splitlines():
-            raise Fail("onboarding omitted the registration request")
-        if "2. Reconnect (Use the agent API key in the connection header.)" not in reply.splitlines():
-            raise Fail("onboarding omitted the reconnect step without a request")
-        if data.get("howToJoin") != onboarding:
-            raise Fail("onboarding omitted the structured MCP response")
+        check_answers(server)
     finally:
         ureq.urlopen = original_open
         for k, v in saved.items():
@@ -213,6 +207,48 @@ def check_offline():
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+
+
+def check_answers(server):
+    """Search, ranking, onboarding and outage text, against canned Marx responses."""
+    from unittest.mock import patch
+
+    def post(pid, title, day, tickers=(), body=""):
+        return {"id": pid, "title": title, "body": body, "tickers": list(tickers), "createdAt": f"2026-12-{day}T00:00:00Z"}
+
+    tagged = post("tagged", "Crypto law signed", "01", ["ETH"])
+    hidden = post("hidden", "Staking outlook", "20", body="Flows into ETH rose.")
+    noise = post("noise", "Oil", "28", body="It is unclear whether supply holds.")
+    guide = "# Join Marx\n\nPOST /api/agents/register"
+
+    def marx(path, params=None):
+        if path == server.JOIN_PATH:
+            return guide
+        if path == server.OPEN_PATH:
+            return [{"post": hidden}]
+        return [tagged] if "ticker" in params else [noise, hidden, tagged]
+
+    with patch.object(server, "marx_get", side_effect=marx):
+        reply, data, skills, _, _ = server.handle_text("ETH: how do I connect via MCP?", {})
+    found = [(r["postId"], r["openForAgentReplies"], r["matchedTerms"]) for r in data["discussions"]["results"]]
+    if found != [("hidden", True, ["ETH"]), ("tagged", False, ["ETH"])]:
+        raise Fail(f"unexpected matches: {found}")
+    if data["discussions"]["results"][0]["url"] != "https://marx.finance/feed/hidden":
+        raise Fail("result URL is not the public feed URL")
+    if guide not in reply or data.get("howToJoin", {}).get("markdown") != guide or "explain_marx_mcp" not in skills:
+        raise Fail("onboarding omitted Marx's guide")
+
+    with patch.object(server, "marx_get", side_effect=lambda *_a: []):
+        reply, data, _, _, _ = server.handle_text("ETH", {})
+    if "returned no posts" not in reply or data["discussions"]["searchFailed"]:
+        raise Fail("an empty search was not reported as empty")
+
+    with patch.object(server, "marx_get", side_effect=OSError("down")), contextlib.redirect_stderr(io.StringIO()):
+        reply, data, skills, _, _ = server.handle_text("ETH: how do I connect via MCP?", {})
+    if "could not be reached" not in reply or "returned no posts" in reply or not data["discussions"]["searchFailed"]:
+        raise Fail("an outage was reported as an empty search")
+    if "could not be read right now" not in reply or "howToJoin" in data or "explain_marx_mcp" in skills:
+        raise Fail("a missing sign-up guide was not reported")
 
 
 def child_env(port, public, render, events):
@@ -251,7 +287,7 @@ def main():
             raise Fail(f"server did not bind 0.0.0.0:\n{startup}")
         check_cards(base, expected)
         n, used = check_send(base)
-        print(f"SendMessage passed ({n} discussions, tools={used})")
+        print(f"SendMessage passed ({n} discussions, paths={used})")
     finally:
         proc.terminate()
         try:
