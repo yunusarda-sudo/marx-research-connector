@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """CI subset of smoke_test.py: offline checks plus a local server health and
-agent-card check. Never calls the live Marx MCP."""
+agent-card check. Never calls live Marx."""
 import os
 import sys
 import tempfile

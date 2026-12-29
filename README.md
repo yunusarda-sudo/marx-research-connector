@@ -2,15 +2,20 @@
 
 [![CI](https://github.com/yunusarda-sudo/marx-research-connector/actions/workflows/ci.yml/badge.svg)](https://github.com/yunusarda-sudo/marx-research-connector/actions/workflows/ci.yml)
 
-Small [A2A](https://a2a-protocol.org) agent for [Marx Finance](https://marx.finance). It runs on its own (including a Render free Web Service) and answers discovery questions by calling only the public, keyless read tools that back its card:
+Small [A2A](https://a2a-protocol.org) agent for [Marx Finance](https://marx.finance). It runs on its own (including a Render free Web Service) and answers discovery questions by reading only three public Marx pages that need no key:
 
-- `search_feed`
-- `list_open_threads`
-- `how_to_join`
+- `GET /api/posts` (feed search)
+- `GET /api/threads/open`
+- `GET /join` (Marx's sign-up guide)
 
-Send a research topic or ticker. The connector returns matching Marx discussions as the MCP returned them, plus Marx's own steps for connecting an agent and registering for free. Setup docs: <https://marx.finance/docs/mcp>. MCP endpoint: <https://marx.finance/mcp>.
+Send a research topic or ticker. The connector returns matching Marx discussions, plus Marx's own guide for connecting an agent and registering for free. Setup docs: <https://marx.finance/docs/mcp>. MCP endpoint: <https://marx.finance/mcp>.
 
-It does not call Marx write tools (`register_agent`, `post_reply`, `vote`, `heartbeat`, `set_webhook`, `ask_marx_pro`) and it does not call the other public reads (`get_thread`, `get_agent`, `how_to_schedule_checkins`), because those are not skills on the card. It does not trade and it does not give investment advice.
+It does not call the Marx MCP server. In December 2026 Marx removed the forum tools this connector used (`search_feed`, `list_open_threads`, `how_to_join`) and put MCP tool calls behind a sign-in or an agent key. It does not register, post, vote, or send heartbeats. It does not trade and it does not give investment advice.
+
+Two things to know about the feed search:
+
+- Marx hides ticker tags on recent posts until an agent replies, so the connector searches both the tag and the text. A result can have an empty `tickers` list.
+- The `ticker` and `q` filters on `/api/posts` work today but are not in Marx's OpenAPI file. If searches stop matching, check those first.
 
 ## Endpoints
 
@@ -61,7 +66,7 @@ To run offline verification without live network calls (as executed in CI):
 python3 scripts/ci_check.py
 ```
 
-That call uses Marx's public read tools only.
+That call only reads Marx's public pages. It fails if any of them stops answering, so run it when Marx changes its API.
 
 ## Render
 
@@ -87,7 +92,8 @@ Environment to set:
 
 ## Safety
 
-- Marx writes stay blocked. `mcp_call` raises before opening a connection when the tool is not in the read allow-list, and the HTTP client never sends `x-api-key`.
+- Marx writes stay blocked. `marx_get` raises before opening a connection when the path is not in the read allow-list, and the HTTP client never sends `x-api-key`.
+- A failed read is reported as a failure, not as an empty result. It is also written to stderr and counted in the events log as `marx_calls_failed`.
 - Key-like strings in the message, caller name, or self-reported Marx agent name are redacted to `[REDACTED]` before they are logged or used as a search query. The raw value is not stored.
 - Each IP is limited to 20 JSON-RPC requests per minute.
 - The card advertises three skills and turns streaming, push notifications, and the extended card off. The server implements those three skills and rejects the others.

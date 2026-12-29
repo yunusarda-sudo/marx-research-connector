@@ -24,8 +24,8 @@ jobs:
       - name: Compile
         run: python -m compileall -q .
 
-      # smoke_test.py itself also sends one SendMessage that calls the live,
-      # public marx.finance MCP. CI skips that step so it never depends on a
+      # smoke_test.py itself also sends one SendMessage that reads the live,
+      # public marx.finance pages. CI skips that step so it never depends on a
       # third-party service; everything else in the smoke test runs.
       - name: Offline checks and local server (no live Marx call)
         run: python scripts/ci_check.py
